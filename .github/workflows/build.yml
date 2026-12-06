@@ -1,0 +1,128 @@
+name: 构建腾讯云 Caddy 镜像
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    name: 构建、验证并发布
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: 生成镜像名称和标签
+        id: meta
+        env:
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          date_tag="$(TZ=Asia/Shanghai date +%Y%m%d)"
+          case "$(uname -m)" in
+            x86_64) native_platform=linux/amd64 ;;
+            aarch64|arm64) native_platform=linux/arm64 ;;
+            *) printf '不支持的构建架构\n' >&2; exit 1 ;;
+          esac
+          if [[ "${ACT:-false}" == "true" ]]; then
+            image=caddy-tencentcloud
+          else
+            repository="${REPOSITORY,,}"
+            component='[a-z0-9]+(([._]|__|-+)[a-z0-9]+)*'
+            if [[ ! "$repository" =~ ^${component}/${component}$ ]]; then
+              printf '仓库名称不能直接作为镜像路径：%s；建议使用 caddy-tencentcloud。\n' "$repository" >&2
+              exit 1
+            fi
+            image="ghcr.io/$repository"
+          fi
+          {
+            printf 'image=%s\n' "$image"
+            printf 'date_tag=%s\n' "$date_tag"
+            printf 'native_platform=%s\n' "$native_platform"
+          } >> "$GITHUB_OUTPUT"
+          printf '镜像：%s:%s\n原生验证平台：%s\n' "$image" "$date_tag" "$native_platform"
+
+      - name: 配置跨架构构建
+        if: env.ACT != 'true'
+        uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+
+      - name: 配置 Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: 构建并加载原生架构镜像
+        uses: docker/build-push-action@v7
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: ${{ env.ACT != 'true' }}
+          DOCKER_BUILD_SUMMARY: ${{ env.ACT != 'true' }}
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ steps.meta.outputs.native_platform }}
+          push: false
+          load: true
+          tags: ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.date_tag }}
+          cache-from: ${{ env.ACT != 'true' && 'type=gha,scope=caddy-tencentcloud' || '' }}
+
+      - name: 验证 Caddy 版本和腾讯云插件
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.date_tag }}
+        run: |
+          set -euo pipefail
+          docker run --rm "$IMAGE" caddy version
+          modules="$(docker run --rm "$IMAGE" caddy list-modules)"
+          printf '%s\n' "$modules"
+          if ! grep -Fxq 'dns.providers.tencentcloud' <<< "$modules"; then
+            printf '镜像缺少腾讯云 DNS 插件\n' >&2
+            exit 1
+          fi
+
+      - name: 登录 GitHub Container Registry
+        if: env.ACT != 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 构建并发布多架构镜像
+        if: env.ACT != 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.date_tag }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.title=caddy-tencentcloud
+          cache-from: type=gha,scope=caddy-tencentcloud
+          cache-to: type=gha,scope=caddy-tencentcloud,mode=max
+
+      - name: 记录构建结果
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          DATE_TAG: ${{ steps.meta.outputs.date_tag }}
+        run: |
+          {
+            printf '## Caddy 腾讯云镜像\n\n'
+            printf -- '- 日期标签：`%s:%s`\n' "$IMAGE" "$DATE_TAG"
+            if [[ "${ACT:-false}" == "true" ]]; then
+              printf -- '- 本地 act：已验证原生架构镜像，未登录仓库、未发布。\n'
+            else
+              printf -- '- 发布平台：`linux/amd64`、`linux/arm64`。\n'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
