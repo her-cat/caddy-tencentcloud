@@ -75,7 +75,7 @@ jobs:
           tags: ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.date_tag }}
           cache-from: ${{ env.ACT != 'true' && 'type=gha,scope=caddy-tencentcloud' || '' }}
 
-      - name: 验证 Caddy 版本和腾讯云插件
+      - name: 验证 Caddy 版本和插件
         env:
           IMAGE: ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.date_tag }}
         run: |
@@ -83,10 +83,12 @@ jobs:
           docker run --rm "$IMAGE" caddy version
           modules="$(docker run --rm "$IMAGE" caddy list-modules)"
           printf '%s\n' "$modules"
-          if ! grep -Fxq 'dns.providers.tencentcloud' <<< "$modules"; then
-            printf '镜像缺少腾讯云 DNS 插件\n' >&2
-            exit 1
-          fi
+          for module in dns.providers.tencentcloud layer4; do
+            if ! grep -Fxq "$module" <<< "$modules"; then
+              printf '镜像缺少插件模块：%s\n' "$module" >&2
+              exit 1
+            fi
+          done
 
       - name: 登录 GitHub Container Registry
         if: env.ACT != 'true'
